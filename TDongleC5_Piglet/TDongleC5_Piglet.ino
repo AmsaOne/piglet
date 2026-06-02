@@ -124,6 +124,11 @@ struct Config {
   String wigleBasicToken;
   String homeSsid;
   String homePsk;
+  // Fallback networks (optional): tried in order if the primary is unavailable.
+  String homeSsid2;
+  String homePsk2;
+  String homeSsid3;
+  String homePsk3;
   String wardriverSsid = "Piglet-WARDRIVE";
   String wardriverPsk  = "wardrive1234";
   uint32_t gpsBaud     = 9600;
@@ -364,6 +369,10 @@ static void cfgAssignKV(const String& k, const String& v) {
   if (k == "wigleBasicToken") cfg.wigleBasicToken = v;
   else if (k == "homeSsid")      cfg.homeSsid = v;
   else if (k == "homePsk")       cfg.homePsk = v;
+  else if (k == "homeSsid2")     cfg.homeSsid2 = v;
+  else if (k == "homePsk2")      cfg.homePsk2 = v;
+  else if (k == "homeSsid3")     cfg.homeSsid3 = v;
+  else if (k == "homePsk3")      cfg.homePsk3 = v;
   else if (k == "wardriverSsid") cfg.wardriverSsid = v;
   else if (k == "wardriverPsk")  cfg.wardriverPsk = v;
   else if (k == "gpsBaud") { uint32_t b = (uint32_t)v.toInt(); if (b > 0) cfg.gpsBaud = b; }
@@ -388,6 +397,11 @@ static bool saveConfigToSD() {
   f.print("wigleBasicToken="); f.println(cfg.wigleBasicToken);
   f.print("homeSsid=");        f.println(cfg.homeSsid);
   f.print("homePsk=");         f.println(cfg.homePsk);
+  f.println("# Fallback networks (optional): tried in order if primary is unavailable");
+  f.print("homeSsid2=");       f.println(cfg.homeSsid2);
+  f.print("homePsk2=");        f.println(cfg.homePsk2);
+  f.print("homeSsid3=");       f.println(cfg.homeSsid3);
+  f.print("homePsk3=");        f.println(cfg.homePsk3);
   f.print("wardriverSsid=");   f.println(cfg.wardriverSsid);
   f.print("wardriverPsk=");    f.println(cfg.wardriverPsk);
   f.print("gpsBaud=");         f.println(cfg.gpsBaud);
@@ -3015,13 +3029,13 @@ static void fixDnsIfNeeded() {
   }
 }
 
-static bool connectSTA(uint32_t timeoutMs) {
-  if (cfg.homeSsid.length() == 0) { Serial.println("[WIFI] No home SSID"); return false; }
-  Serial.print("[WIFI] Connecting to: "); Serial.println(cfg.homeSsid);
+// Attempt a single network for up to timeoutMs. Drains GPS the whole time.
+static bool connectOne(const String& ssid, const String& psk, uint32_t timeoutMs) {
+  Serial.print("[WIFI] Connecting to: "); Serial.println(ssid);
   IPAddress dns1(1,1,1,1), dns2(8,8,8,8);
   WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, dns1, dns2);
   delay(50);
-  WiFi.begin(cfg.homeSsid.c_str(), cfg.homePsk.c_str());
+  WiFi.begin(ssid.c_str(), psk.c_str());
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
     // Drain GPS buffer every poll cycle — at 9600 baud, ~192 bytes arrive per 200ms
@@ -3034,6 +3048,26 @@ static bool connectSTA(uint32_t timeoutMs) {
   Serial.println(ok ? "[WIFI] Connected" : "[WIFI] Failed");
   if (ok) { Serial.print("[WIFI] IP: "); Serial.println(WiFi.localIP()); fixDnsIfNeeded(); }
   return ok;
+}
+
+// Try the primary network, then any configured fallbacks, in order. The total
+// timeout budget is split across the configured networks (floor 4 s each) so
+// adding fallbacks does not lengthen a field boot where none are present.
+// First successful association wins.
+static bool connectSTA(uint32_t timeoutMs) {
+  const String ssids[] = { cfg.homeSsid, cfg.homeSsid2, cfg.homeSsid3 };
+  const String psks[]  = { cfg.homePsk,  cfg.homePsk2,  cfg.homePsk3  };
+  int count = 0;
+  for (int i = 0; i < 3; i++) if (ssids[i].length() > 0) count++;
+  if (count == 0) { Serial.println("[WIFI] No home SSID"); return false; }
+  uint32_t per = timeoutMs / count;
+  if (per < 4000) per = 4000;  // ensure each network gets a fair association window
+  for (int i = 0; i < 3; i++) {
+    if (ssids[i].length() == 0) continue;
+    if (connectOne(ssids[i], psks[i], per)) return true;
+    WiFi.disconnect(true, false); delay(50);  // clean state before next attempt
+  }
+  return false;
 }
 
 static void stopAPIfAllowed() {
